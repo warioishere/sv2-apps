@@ -1,5 +1,7 @@
-use std::net::SocketAddr;
-use stratum_apps::stratum_core::parsers_sv2::{AnyMessageOwned, JobDeclarationOwned};
+use std::{net::SocketAddr, time::Duration};
+use stratum_apps::stratum_core::parsers_sv2::{
+    AnyMessage, AnyMessageOwned, JobDeclarationOwned, Tlv,
+};
 
 use async_channel::{Receiver, RecvError, Sender, unbounded};
 use stratum_apps::{
@@ -10,10 +12,17 @@ use stratum_apps::{
     mining_run::MiningRun,
     network_helpers::{TCP_CONNECT_TIMEOUT, connect_with_noise, resolve_host},
     stratum_core::{
+        binary_sv2::Seq064KOwned,
         common_messages_sv2::{
             MESSAGE_TYPE_SETUP_CONNECTION_ERROR, MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
         },
-        handlers_sv2::HandleCommonMessagesFromServerOwnedAsync,
+        extensions_sv2::{
+            EXTENSION_TYPE_COINBASE_TRANSACTION_PAYOUTS, MESSAGE_TYPE_SET_PAYOUT_DISTRIBUTION,
+            RequestExtensionsOwned,
+        },
+        handlers_sv2::{
+            HandleCommonMessagesFromServerOwnedAsync, HandleExtensionsFromServerOwnedAsync,
+        },
         parsers_sv2::JobDeclaration,
     },
     utils::{
@@ -28,16 +37,20 @@ use crate::{
     error::{self, Action, JDCError, JDCErrorKind, JDCResult, LoopControl},
     io_task::spawn_io_tasks,
     jd_mode::JDMode,
-    utils::{UpstreamEntry, get_setup_connection_message_jds},
+    utils::{UpstreamEntry, frame_with_tlvs, get_setup_connection_message_jds},
 };
 
 mod message_handler;
 
+/// How long JDC waits for each step of the Coinbase Transaction Payouts negotiation: the answer to
+/// `RequestExtensions`, then the first `SetPayoutDistribution`.
+const EXTENSION_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Holds all channels required for Job Declarator communication.
 #[derive(Clone)]
 pub struct JobDeclaratorIo {
-    channel_manager_sender: Sender<JobDeclarationOwned>,
-    channel_manager_receiver: Receiver<JobDeclarationOwned>,
+    channel_manager_sender: Sender<AnyMessageOwned>,
+    channel_manager_receiver: Receiver<(JobDeclarationOwned, Option<Vec<Tlv>>)>,
     jds_sender: Sender<OutboundFrame>,
     jds_receiver: Receiver<InboundFrame>,
 }
@@ -60,6 +73,13 @@ pub struct JobDeclarator {
     socket_address: SocketAddr,
     /// Config JDC mode
     mode: JDMode,
+    /// Whether the Coinbase Transaction Payouts extension is requested from this JDS.
+    request_coinbase_transaction_payouts: bool,
+    /// Whether the JDS agreed to the Coinbase Transaction Payouts extension.
+    coinbase_transaction_payouts_negotiated: bool,
+    /// The payout distribution that ended the negotiation, until [`Self::start`] forwards it to
+    /// the Channel Manager. A pair JDC only probes is never started, and has no Channel Manager.
+    first_payout_distribution: Option<AnyMessageOwned>,
 }
 
 #[cfg_attr(not(test), hotpath::measure_all)]
@@ -129,8 +149,8 @@ impl JobDeclarator {
     /// - Spawns background IO tasks for reading/writing frames.
     pub async fn new(
         upstream_entry: &UpstreamEntry,
-        channel_manager_sender: Sender<JobDeclarationOwned>,
-        channel_manager_receiver: Receiver<JobDeclarationOwned>,
+        channel_manager_sender: Sender<AnyMessageOwned>,
+        channel_manager_receiver: Receiver<(JobDeclarationOwned, Option<Vec<Tlv>>)>,
         mining_run: &MiningRun,
         fallback_coordinator: FallbackCoordinator,
         mode: JDMode,
@@ -192,6 +212,9 @@ impl JobDeclarator {
             job_declarator_io,
             socket_address: addr,
             mode,
+            request_coinbase_transaction_payouts: upstream_entry.coinbase_transaction_payouts,
+            coinbase_transaction_payouts_negotiated: false,
+            first_payout_distribution: None,
         })
     }
 
@@ -200,9 +223,20 @@ impl JobDeclarator {
     /// - Waits for shutdown signals.
     /// - Handles incoming messages from Job Declarator and Channel Manager.
     /// - Cleans up on termination.
-    pub async fn start(self, mining_run: MiningRun, fallback_coordinator: FallbackCoordinator) {
+    pub async fn start(mut self, mining_run: MiningRun, fallback_coordinator: FallbackCoordinator) {
         let fallback_token = fallback_coordinator.token();
         mining_run.clone().spawn(fallback_coordinator.track(async move {
+            if let Some(distribution) = self.first_payout_distribution.take()
+                && let Err(e) = self.forward_to_channel_manager(distribution).await
+            {
+                error!(error = ?e, "Forwarding the first payout distribution failed");
+                Self::handle_error_action(
+                    "JobDeclarator::forward_to_channel_manager",
+                    &e,
+                    &mining_run,
+                    &fallback_token,
+                );
+            }
             loop {
                 let mut self_clone_1 = self.clone();
                 let self_clone_2 = self.clone();
@@ -307,21 +341,134 @@ impl JobDeclarator {
             .await?;
 
         info!("Job declarator: SV2 handshake completed successfully.");
+
+        if self.request_coinbase_transaction_payouts {
+            self.negotiate_coinbase_transaction_payouts().await?;
+        }
         Ok(())
+    }
+
+    /// Whether the JDS agreed to the Coinbase Transaction Payouts extension in
+    /// [`Self::setup_connection`].
+    pub fn coinbase_transaction_payouts_negotiated(&self) -> bool {
+        self.coinbase_transaction_payouts_negotiated
+    }
+
+    /// Negotiates the Coinbase Transaction Payouts extension with the JDS.
+    ///
+    /// When the JDS agrees, the first `SetPayoutDistribution` must follow right away. It is kept
+    /// until [`Self::start`], which forwards it to the Channel Manager ahead of any other message,
+    /// so that no job is declared before the distribution is known. A JDS that rejects the
+    /// extension, or does not answer at all, leaves JDC on the base protocol.
+    async fn negotiate_coinbase_transaction_payouts(
+        &mut self,
+    ) -> JDCResult<(), error::JobDeclarator> {
+        let request_extensions = RequestExtensionsOwned {
+            request_id: 0,
+            requested_extensions: Seq064KOwned::new(vec![
+                EXTENSION_TYPE_COINBASE_TRANSACTION_PAYOUTS,
+            ])
+            .map_err(JDCError::stop_mining)?,
+        };
+        let sv2_frame =
+            OutboundFrame::from_message(AnyMessageOwned::Extensions(request_extensions.into()))
+                .map_err(JDCError::stop_mining)?;
+        self.job_declarator_io
+            .jds_sender
+            .send(sv2_frame)
+            .await
+            .map_err(|_| JDCError::fallback(JDCErrorKind::ChannelErrorSender))?;
+
+        let Some(mut response) = self.next_negotiation_frame().await? else {
+            warn!(
+                "JDS did not answer the Coinbase Transaction Payouts negotiation, continuing with the base protocol"
+            );
+            return Ok(());
+        };
+        let header = response.header();
+        if !matches!(
+            protocol_message_type(header.ext_type(), header.msg_type()),
+            MessageType::Extensions
+        ) {
+            return Err(JDCError::fallback(JDCErrorKind::UnexpectedMessage(
+                header.ext_type(),
+                header.msg_type(),
+            )));
+        }
+        self.handle_extensions_message_frame_from_server(None, header, response.payload())
+            .await?;
+        if !self.coinbase_transaction_payouts_negotiated {
+            return Ok(());
+        }
+
+        info!(
+            "Coinbase Transaction Payouts negotiated with JDS, waiting for the payout distribution"
+        );
+        let Some(mut distribution) = self.next_negotiation_frame().await? else {
+            error!("JDS negotiated Coinbase Transaction Payouts but sent no payout distribution");
+            return Err(JDCError::fallback(JDCErrorKind::Timeout));
+        };
+        let header = distribution.header();
+        if header.ext_type_without_channel_msg() != EXTENSION_TYPE_COINBASE_TRANSACTION_PAYOUTS
+            || header.msg_type() != MESSAGE_TYPE_SET_PAYOUT_DISTRIBUTION
+        {
+            error!("Expected SetPayoutDistribution from JDS");
+            return Err(JDCError::fallback(JDCErrorKind::UnexpectedMessage(
+                header.ext_type(),
+                header.msg_type(),
+            )));
+        }
+        let distribution = AnyMessage::try_from((header, distribution.payload()))
+            .map_err(JDCError::fallback)?
+            .into_owned();
+        self.first_payout_distribution = Some(distribution);
+        Ok(())
+    }
+
+    // Waits for the next frame from the JDS during extension negotiation. Returns `None` if
+    // nothing arrives within the negotiation timeout.
+    async fn next_negotiation_frame(
+        &mut self,
+    ) -> JDCResult<Option<InboundFrame>, error::JobDeclarator> {
+        match tokio::time::timeout(
+            EXTENSION_NEGOTIATION_TIMEOUT,
+            self.job_declarator_io.jds_receiver.recv(),
+        )
+        .await
+        {
+            Ok(frame) => Ok(Some(frame.map_err(JDCError::fallback)?)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    async fn forward_to_channel_manager(
+        &self,
+        message: AnyMessageOwned,
+    ) -> JDCResult<(), error::JobDeclarator> {
+        self.job_declarator_io
+            .channel_manager_sender
+            .send(message)
+            .await
+            .map_err(|e| {
+                error!(error=?e, "Failed to send Job declarator message to channel manager.");
+                JDCError::stop_mining(JDCErrorKind::ChannelErrorSender)
+            })
     }
 
     // Handles what the `channel_manager_receiver` channel delivered: a message is forwarded to
     // the Job Declarator, and a closed channel is logged.
     async fn handle_message_from_channel_manager(
         &self,
-        received: Result<JobDeclarationOwned, RecvError>,
+        received: Result<(JobDeclarationOwned, Option<Vec<Tlv>>), RecvError>,
     ) -> JDCResult<(), error::JobDeclarator> {
         match received {
-            Ok(msg) => {
+            Ok((msg, tlvs)) => {
                 debug!("Forwarding message from channel manager to JDS.");
-                let message = AnyMessageOwned::JobDeclaration(msg);
-                let sv2_frame =
-                    OutboundFrame::from_message(message).map_err(JDCError::stop_mining)?;
+                let sv2_frame = match tlvs {
+                    Some(tlvs) => frame_with_tlvs(msg, &tlvs).map_err(JDCError::stop_mining)?,
+                    None => OutboundFrame::from_message(AnyMessageOwned::JobDeclaration(msg))
+                        .map_err(JDCError::stop_mining)?,
+                };
                 self.job_declarator_io
                     .jds_sender
                     .send(sv2_frame)
@@ -365,14 +512,12 @@ impl JobDeclarator {
                 let message = JobDeclaration::try_from((message_type, sv2_frame.payload()))
                     .map_err(JDCError::fallback)?
                     .into_owned();
-                self.job_declarator_io
-                    .channel_manager_sender
-                    .send(message)
-                    .await
-                    .map_err(|e| {
-                        error!(error=?e, "Failed to send Job declaration message to channel manager.");
-                        JDCError::stop_mining(JDCErrorKind::ChannelErrorSender)
-                    })?;
+                self.forward_to_channel_manager(AnyMessageOwned::JobDeclaration(message))
+                    .await?;
+            }
+            MessageType::Extensions => {
+                self.handle_extensions_message_frame_from_server(None, header, sv2_frame.payload())
+                    .await?;
             }
             _ => {
                 warn!("Received unsupported message type from Job declarator: {message_type}");
@@ -403,9 +548,10 @@ mod tests {
     use crate::config::ConfigJDCMode;
     use std::time::Duration;
     use stratum_apps::stratum_core::{
-        common_messages_sv2::ChannelEndpointChangedOwned,
+        common_messages_sv2::{ChannelEndpointChangedOwned, SetupConnectionSuccess},
+        extensions_sv2::{RequestExtensionsSuccessOwned, SetPayoutDistributionOwned},
         job_declaration_sv2::{AllocateMiningJobTokenOwned, AllocateMiningJobTokenSuccessOwned},
-        parsers_sv2::CommonMessagesOwned,
+        parsers_sv2::{CoinbaseTransactionPayoutsOwned, CommonMessagesOwned, ExtensionsOwned},
     };
 
     #[tokio::test]
@@ -424,6 +570,9 @@ mod tests {
             },
             socket_address: "127.0.0.1:1234".parse().expect("valid socket address"),
             mode: JDMode::new(ConfigJDCMode::FullTemplate),
+            request_coinbase_transaction_payouts: false,
+            coinbase_transaction_payouts_negotiated: false,
+            first_payout_distribution: None,
         };
 
         let response: Message = Message::Common(CommonMessagesOwned::ChannelEndpointChanged(
@@ -465,7 +614,10 @@ mod tests {
                 coinbase_outputs: vec![].try_into().expect("empty outputs fit"),
             })
         };
-        channel_manager_sender.send(from_jds(0)).await.unwrap();
+        channel_manager_sender
+            .send(AnyMessageOwned::JobDeclaration(from_jds(0)))
+            .await
+            .unwrap();
 
         let jd = JobDeclarator {
             job_declarator_io: JobDeclaratorIo {
@@ -476,6 +628,9 @@ mod tests {
             },
             socket_address: "127.0.0.1:1234".parse().expect("valid socket address"),
             mode: JDMode::new(ConfigJDCMode::FullTemplate),
+            request_coinbase_transaction_payouts: false,
+            coinbase_transaction_payouts_negotiated: false,
+            first_payout_distribution: None,
         };
         jd.start(
             MiningRun::new(&TaskManager::default()),
@@ -494,7 +649,7 @@ mod tests {
         })
         .await
         .expect("the loop never took the message off its queue");
-        cm_tx.send(message(2)).await.unwrap();
+        cm_tx.send((message(2), None)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Make room for the message that is waiting to be forwarded.
@@ -506,11 +661,98 @@ mod tests {
             .unwrap();
         assert!(matches!(
             forwarded,
-            JobDeclarationOwned::AllocateMiningJobTokenSuccess(m) if m.request_id == 1
+            AnyMessageOwned::JobDeclaration(JobDeclarationOwned::AllocateMiningJobTokenSuccess(m))
+                if m.request_id == 1
         ));
         tokio::time::timeout(wait, jds_outbox.recv())
             .await
             .expect("the channel manager's message was never forwarded")
             .unwrap();
+    }
+
+    // Negotiating Coinbase Transaction Payouts succeeds with nobody on the other end of the
+    // channel manager's queue, as in a probe of the pair, and the payout distribution that ends it
+    // is the first message forwarded once the job declarator starts.
+    #[tokio::test]
+    async fn first_payout_distribution_is_forwarded_when_started() {
+        let (channel_manager_sender, channel_manager_inbox) = unbounded();
+        let (_cm_tx, channel_manager_receiver) = unbounded();
+        let (jds_sender, _jds_outbox) = unbounded();
+        let (jds_inbound_sender, jds_receiver) = unbounded();
+
+        let answers = [
+            Message::Common(CommonMessagesOwned::SetupConnectionSuccess(
+                SetupConnectionSuccess {
+                    used_version: 2,
+                    flags: 0,
+                },
+            )),
+            Message::Extensions(
+                RequestExtensionsSuccessOwned {
+                    request_id: 0,
+                    supported_extensions: Seq064KOwned::new(vec![
+                        EXTENSION_TYPE_COINBASE_TRANSACTION_PAYOUTS,
+                    ])
+                    .unwrap(),
+                }
+                .into(),
+            ),
+            Message::Extensions(
+                SetPayoutDistributionOwned {
+                    distribution_id: 7,
+                    pool_payout: vec![].try_into().unwrap(),
+                    payouts: Vec::new().try_into().unwrap(),
+                    dust_limits: Vec::new().try_into().unwrap(),
+                    additional_outputs: Vec::new().try_into().unwrap(),
+                }
+                .into(),
+            ),
+        ];
+        let connect = async |channel_manager_sender| {
+            for answer in &answers {
+                jds_inbound_sender
+                    .send(serialize_frame(answer.clone()))
+                    .await
+                    .unwrap();
+            }
+            let mut jd = JobDeclarator {
+                job_declarator_io: JobDeclaratorIo {
+                    channel_manager_sender,
+                    channel_manager_receiver: channel_manager_receiver.clone(),
+                    jds_sender: jds_sender.clone(),
+                    jds_receiver: jds_receiver.clone(),
+                },
+                socket_address: "127.0.0.1:1234".parse().expect("valid socket address"),
+                mode: JDMode::new(ConfigJDCMode::FullTemplate),
+                request_coinbase_transaction_payouts: true,
+                coinbase_transaction_payouts_negotiated: false,
+                first_payout_distribution: None,
+            };
+            jd.setup_connection().await.map(|()| jd)
+        };
+
+        let (closed, _) = unbounded();
+        connect(closed)
+            .await
+            .expect("a probe has no channel manager to forward to");
+
+        let jd = connect(channel_manager_sender).await.unwrap();
+        assert!(jd.coinbase_transaction_payouts_negotiated());
+        assert!(channel_manager_inbox.is_empty());
+        jd.start(
+            MiningRun::new(&TaskManager::default()),
+            FallbackCoordinator::new(),
+        )
+        .await;
+        let forwarded = tokio::time::timeout(Duration::from_secs(5), channel_manager_inbox.recv())
+            .await
+            .expect("the payout distribution was never forwarded")
+            .unwrap();
+        assert!(matches!(
+            forwarded,
+            AnyMessageOwned::Extensions(ExtensionsOwned::CoinbaseTransactionPayouts(
+                CoinbaseTransactionPayoutsOwned::SetPayoutDistribution(d)
+            )) if d.distribution_id == 7
+        ));
     }
 }

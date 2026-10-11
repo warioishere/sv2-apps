@@ -19,7 +19,9 @@ use stratum_apps::{
     mining_run::MiningRun,
     stratum_core::{
         bitcoin::TxOut,
-        parsers_sv2::{JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv},
+        parsers_sv2::{
+            AnyMessageOwned, JobDeclarationOwned, MiningOwned, TemplateDistributionOwned, Tlv,
+        },
     },
     tp_type::{TemplateProviderType, resolve_ipc_socket_path},
     upstream_selector::{Attempt, UpstreamSelector},
@@ -44,10 +46,10 @@ struct Io {
     channel_manager_to_upstream_receiver: Receiver<OutboundFrame>,
     upstream_to_channel_manager_sender: Sender<InboundFrame>,
     upstream_to_channel_manager_receiver: Receiver<InboundFrame>,
-    channel_manager_to_jd_sender: Sender<JobDeclarationOwned>,
-    channel_manager_to_jd_receiver: Receiver<JobDeclarationOwned>,
-    jd_to_channel_manager_sender: Sender<JobDeclarationOwned>,
-    jd_to_channel_manager_receiver: Receiver<JobDeclarationOwned>,
+    channel_manager_to_jd_sender: Sender<(JobDeclarationOwned, Option<Vec<Tlv>>)>,
+    channel_manager_to_jd_receiver: Receiver<(JobDeclarationOwned, Option<Vec<Tlv>>)>,
+    jd_to_channel_manager_sender: Sender<AnyMessageOwned>,
+    jd_to_channel_manager_receiver: Receiver<AnyMessageOwned>,
     downstream_to_channel_manager_sender: Sender<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
     downstream_to_channel_manager_receiver: Receiver<(DownstreamId, MiningOwned, Option<Vec<Tlv>>)>,
     channel_manager_to_tp_sender: Sender<TemplateDistributionOwned>,
@@ -462,7 +464,7 @@ impl JdcRuntime<TemplateProviderReady> {
 
 impl JdcRuntime<ChannelManagerReady> {
     async fn try_upstream(
-        self,
+        mut self,
     ) -> Result<JdcRuntime<ModeReady>, (JDCErrorKind, JdcRuntime<ChannelManagerReady>)> {
         info!("Attempting to initialize upstream...");
 
@@ -472,6 +474,10 @@ impl JdcRuntime<ChannelManagerReady> {
                     .start(self.mining_run.clone(), self.fallback_coordinator.clone())
                     .await;
 
+                self.state
+                    .channel_manager
+                    .coinbase_transaction_payouts_with_jds =
+                    job_declarator.coinbase_transaction_payouts_negotiated();
                 job_declarator
                     .start(self.mining_run.clone(), self.fallback_coordinator.clone())
                     .await;
@@ -576,8 +582,8 @@ struct PairConnector {
 struct PairChannels {
     upstream_to_channel_manager: Sender<InboundFrame>,
     channel_manager_to_upstream: Receiver<OutboundFrame>,
-    jd_to_channel_manager: Sender<JobDeclarationOwned>,
-    channel_manager_to_jd: Receiver<JobDeclarationOwned>,
+    jd_to_channel_manager: Sender<AnyMessageOwned>,
+    channel_manager_to_jd: Receiver<(JobDeclarationOwned, Option<Vec<Tlv>>)>,
 }
 
 impl PairChannels {
