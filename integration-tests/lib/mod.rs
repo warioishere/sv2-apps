@@ -50,7 +50,7 @@ const POOL_MINING_RESTART_FLOOR: Duration = Duration::from_secs(1);
 
 pub const POOL_COINBASE_REWARD_ADDRESS: &str = "tb1qa0sm0hxzj0x25rh8gw5xlzwlsfvvyz8u96w3p8";
 const POOL_COINBASE_REWARD_DESCRIPTOR: &str = "addr(tb1qa0sm0hxzj0x25rh8gw5xlzwlsfvvyz8u96w3p8)";
-const JDC_COINBASE_REWARD_DESCRIPTOR: &str = "addr(tb1qpusf5256yxv50qt0pm0tue8k952fsu5lzsphft)";
+pub const JDC_COINBASE_REWARD_DESCRIPTOR: &str = "addr(tb1qpusf5256yxv50qt0pm0tue8k952fsu5lzsphft)";
 
 static LOGGER: OnceCell<()> = OnceCell::new();
 
@@ -258,8 +258,8 @@ pub fn start_jdc_with_user_identities(
     jdc_signature: &str,
     initial_upstream_backoff: Option<Duration>,
 ) -> (JobDeclaratorClient, SocketAddr, Option<SocketAddr>) {
-    start_jdc_inner(
-        pool,
+    start_jdc_with_upstreams(
+        jdc_upstreams(pool),
         template_provider_config,
         supported_extensions,
         required_extensions,
@@ -284,8 +284,8 @@ pub fn start_jdc_with_share_batch_size(
         .iter()
         .map(|&(p, j)| (p, j, "IT_TEST".to_string()))
         .collect();
-    start_jdc_inner(
-        &pool_with_ids,
+    start_jdc_with_upstreams(
+        jdc_upstreams(&pool_with_ids),
         template_provider_config,
         vec![],
         vec![],
@@ -299,10 +299,31 @@ pub fn start_jdc_with_share_batch_size(
     )
 }
 
+// The upstream entries for `pool`, given as (pool_address, jds_address, user_identity).
+fn jdc_upstreams(
+    pool: &[(SocketAddr, SocketAddr, String)],
+) -> Vec<jd_client_sv2::config::Upstream> {
+    let authority_pubkey =
+        Secp256k1PublicKey::try_from(TEST_AUTHORITY_PUBLIC_KEY.to_string()).unwrap();
+    pool.iter()
+        .map(|(pool_addr, jds_addr, user_identity)| {
+            jd_client_sv2::config::Upstream::new(
+                authority_pubkey,
+                pool_addr.ip().to_string(),
+                pool_addr.port(),
+                jds_addr.ip().to_string(),
+                jds_addr.port(),
+                user_identity.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Like [`start_jdc_with_user_identities`], with fully specified upstream entries, for tests that
+/// need per-upstream settings beyond the addresses and user identity.
 #[allow(clippy::too_many_arguments)]
-fn start_jdc_inner(
-    pool: &[(SocketAddr, SocketAddr, String)], /* (pool_address, jds_address,
-                                                * per_upstream_user_identity) */
+pub fn start_jdc_with_upstreams(
+    upstreams: Vec<jd_client_sv2::config::Upstream>,
     template_provider_config: TemplateProviderType,
     supported_extensions: Vec<u16>,
     required_extensions: Vec<u16>,
@@ -314,25 +335,10 @@ fn start_jdc_inner(
     initial_upstream_backoff: Option<Duration>,
     share_batch_size: usize,
 ) -> (JobDeclaratorClient, SocketAddr, Option<SocketAddr>) {
-    use jd_client_sv2::config::{JobDeclaratorClientConfig, ProtocolConfig, Upstream};
+    use jd_client_sv2::config::{JobDeclaratorClientConfig, ProtocolConfig};
     let jdc_address = get_available_address();
     let coinbase_reward_script =
         CoinbaseRewardScript::from_descriptor(JDC_COINBASE_REWARD_DESCRIPTOR).unwrap();
-    let authority_pubkey =
-        Secp256k1PublicKey::try_from(TEST_AUTHORITY_PUBLIC_KEY.to_string()).unwrap();
-    let upstreams = pool
-        .iter()
-        .map(|(pool_addr, jds_addr, per_upstream_id)| {
-            Upstream::new(
-                authority_pubkey,
-                pool_addr.ip().to_string(),
-                pool_addr.port(),
-                jds_addr.ip().to_string(),
-                jds_addr.port(),
-                per_upstream_id.clone(),
-            )
-        })
-        .collect();
     let protocol_config = ProtocolConfig::new(2, 2, coinbase_reward_script);
     let monitoring_address = if enable_monitoring {
         Some(get_available_address())
