@@ -1,7 +1,8 @@
 # Builds the JD Client of this branch, which adds Coinbase Transaction Payouts
 # (0x0003), and publishes it as ghcr.io/warioishere/jd_client_sv2 for the
 # sv2-ui branch that runs it. Each platform builds on a native runner; the
-# merge job joins both into one multi-arch tag.
+# merge job joins both into one multi-arch tag that names the commit. sv2-ui pins
+# that tag, since a JDC only accepts the config written by the sv2-ui made for it.
 name: Build JDC 0x0003 image (GHCR)
 
 on:
@@ -91,13 +92,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create multi-arch tags
+      - name: Create multi-arch tag
         working-directory: /tmp/digests
         run: |
           docker buildx imagetools create \
-            -t "${IMAGE}:0x0003" \
             -t "${IMAGE}:0x0003-${GITHUB_SHA::7}" \
             $(printf "${IMAGE}@sha256:%s " *)
 
       - name: Inspect
-        run: docker buildx imagetools inspect "${IMAGE}:0x0003"
+        run: docker buildx imagetools inspect "${IMAGE}:0x0003-${GITHUB_SHA::7}"
