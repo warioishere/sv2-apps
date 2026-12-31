@@ -39,6 +39,7 @@ mod jdc_runtime;
 mod job_declarator;
 #[cfg(feature = "monitoring")]
 pub mod monitoring;
+mod payout_distribution;
 mod template_receiver;
 mod upstream;
 pub mod utils;
@@ -163,6 +164,7 @@ impl JobDeclaratorClient {
             jds_port: u.jds_port,
             authority_pubkey: u.authority_pubkey,
             user_identity: u.user_identity.clone(),
+            coinbase_transaction_payouts: u.coinbase_transaction_payouts,
         }))
         .with_initial_backoff(self.initial_upstream_backoff)
     }
